@@ -16,8 +16,11 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90),
-    reason="DeepSeek-V4.1 DFly2 on Hopper",
+    or not (
+        current_platform.is_device_capability_family(90)
+        or current_platform.is_device_capability_family(100)
+    ),
+    reason="DeepSeek-V4.1 DFly2 on Hopper or Blackwell DC",
 )
 
 
@@ -224,14 +227,18 @@ def test_split_context_attention_preserves_sparse_masks_and_empty_rows(batch, he
     indices = indices.view(batch, 646)[:, :640]
     indices[:, ::7] = -1
     sink = torch.linspace(-12, 12, heads, device="cuda")
+    # The FlashMLA reference requires at least 64 heads on Blackwell DC.
+    padded_heads = (
+        max(64, heads) if current_platform.is_device_capability_family(100) else heads
+    )
     expected = flash_mla_sparse_fwd(
-        query,
+        F.pad(query, (0, 0, 0, padded_heads - heads)),
         keys.view(-1, 1, 512),
         indices[:, None].contiguous(),
         512**-0.5,
         512,
-        sink,
-    )[0]
+        F.pad(sink, (0, padded_heads - heads)),
+    )[0][:, :heads]
     actual = dfly_context_attention(query, keys, indices, sink)
     torch.testing.assert_close(actual, expected, atol=0.004, rtol=0.02)
     indices[-1].fill_(-1)
@@ -291,9 +298,10 @@ def _rotate(x, positions, cache, inverse=False):
     return torch.cat((x[..., :-64], tail.flatten(-2).bfloat16()), -1)
 
 
+@pytest.mark.parametrize("batch_invariant", [False, True])
 @torch.inference_mode()
 def test_attentive_correction_matches_causal_block_reference(
-    checkpoint_configs, dist_init
+    checkpoint_configs, dist_init, monkeypatch, batch_invariant
 ):
     """The block read includes slot zero, itself, and the sampled previous token.
 
@@ -302,6 +310,8 @@ def test_attentive_correction_matches_causal_block_reference(
     """
     from vllm.models.deepseek_v41.nvidia.dfly import DFlyContext, DFlyHiddenCorrection
 
+    # Exercise both split-context attention and the padded FlashMLA fallback.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", str(int(batch_invariant)))
     config = _engine_config(checkpoint_configs)
     config = copy(config)
     config.model_config = config.speculative_config.draft_model_config
@@ -354,9 +364,9 @@ def test_attentive_correction_matches_causal_block_reference(
             ctx = torch.zeros_like(q)
             keys = context.kv[0, [0, 2, 7, 15]].float()
             scores = q[0].float() @ keys.T / 512**0.5
-            probs = torch.softmax(torch.cat((scores, attn.attn_sink[:, None]), -1), -1)[
-                :, :-1
-            ]
+            probs = torch.softmax(
+                torch.cat((scores, attn.attn_sink[:heads, None]), -1), -1
+            )[:, :-1]
             ctx[0] = (probs @ keys).bfloat16()
             keys = torch.stack(expected_keys, dim=1).float()
             scores = torch.einsum("bhd,bkd->bhk", q.float(), keys) / 512**0.5
