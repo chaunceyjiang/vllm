@@ -265,8 +265,8 @@ def _tiny_llm(
     tmp_path, monkeypatch, additional_config: dict, max_num_batched_tokens: int = 4096
 ):
     """A two-layer Muse Spark at TEP2 with O(1) random weights (`_random_weights`);
-    `built` holds each rank's count of layers with Ulysses copies. Skips unless
-    gfx950."""
+    returns the LLM and each rank's count of layers with Ulysses copies. Skips
+    unless gfx950."""
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     # `apply_model` and `collective_rpc` send functions to the TP workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -297,8 +297,7 @@ def _tiny_llm(
         enforce_eager=True,
         additional_config=additional_config,
     )
-    llm.built = llm.apply_model(_random_weights)
-    return llm
+    return llm, llm.apply_model(_random_weights)
 
 
 def _prompt_logprobs(llm) -> torch.Tensor:
@@ -348,11 +347,11 @@ def test_ulysses_prefill_matches_the_token_sharded_stream(
     the stream without Ulysses. A wrong head or rank order moves them by far more.
     The reference sets the option with steps too small for the token-sharded
     stream, where it is ignored and builds no Ulysses copies."""
-    llm = _tiny_llm(tmp_path, monkeypatch, ON, max_num_batched_tokens=512)
-    assert llm.built == [0, 0]
+    llm, built = _tiny_llm(tmp_path, monkeypatch, ON, max_num_batched_tokens=512)
+    assert built == [0, 0]
     reference = _prompt_logprobs(llm)
     del llm
-    llm = _tiny_llm(tmp_path, monkeypatch, options)
+    llm, _ = _tiny_llm(tmp_path, monkeypatch, options)
     assert llm.apply_model(_held_copies) == [[_copies(options)] * LAYERS] * 2
     llm.apply_model(_count_ulysses_exchanges)
     ulysses = _prompt_logprobs(llm)
@@ -462,8 +461,8 @@ def test_ulysses_prefill_follows_weight_reloads(tmp_path, monkeypatch) -> None:
     held copy equals one built fresh from the reloaded weights, and the Ulysses
     step changes with perturbed weights and returns to its logprobs with the
     original ones."""
-    llm = _tiny_llm(tmp_path, monkeypatch, ON)
-    assert llm.built == [LAYERS] * 2
+    llm, built = _tiny_llm(tmp_path, monkeypatch, ON)
+    assert built == [LAYERS] * 2
 
     def reload(exponent: int) -> list[int]:
         result = llm.collective_rpc(_reload_attention, args=(exponent, False))
