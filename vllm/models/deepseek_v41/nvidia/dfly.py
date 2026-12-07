@@ -142,7 +142,8 @@ class DFlyContext(nn.Module):
                 self.indices[:batch, : self.context_width],
                 sink,
             )
-        padded_heads = max(8, next_power_of_2(heads))
+        min_heads = 8 if current_platform.is_device_capability_family(90) else 64
+        padded_heads = max(min_heads, next_power_of_2(heads))
         if heads != padded_heads:
             q = torch.nn.functional.pad(q, (0, 0, 0, padded_heads - heads))
         keys = self.indices[:batch]
@@ -206,7 +207,8 @@ class DFlyMLA(nn.Module):
             quant_config=config.quant_config if correction else None,
             prefix=f"{prefix}.wq_b",
         )
-        padded_heads = max(8, next_power_of_2(self.local_heads))
+        min_heads = 8 if current_platform.is_device_capability_family(90) else 64
+        padded_heads = max(min_heads, next_power_of_2(self.local_heads))
         self.attn_sink = make_attention_sink(padded_heads, torch.float32)
         self.wo_a = DeepseekV4GroupedWoA(
             hf.num_attention_heads * hf.head_dim // hf.o_groups,
@@ -274,26 +276,13 @@ class DFlyDecoderLayer(DeepseekV4DecoderLayer):
         mhc_stream: torch.cuda.Stream | None = None,
         fuse_mhc_all_reduce: bool = False,
     ):
-        hf = vllm_config.model_config.hf_config
         super().__init__(
             vllm_config,
             prefix,
-            topk_indices_buffer=torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                hf.index_topk,
-                dtype=torch.int32,
-            ),
+            attention_cls=DFlyAttention,
             mhc_stream=mhc_stream,
             fuse_mhc_all_reduce=fuse_mhc_all_reduce,
         )
-        attn_prefix = f"{prefix}.attn"
-        # The replacement reads target KV and owns no paged cache. Remove the
-        # parent attention's registrations before the runner discovers caches.
-        context = vllm_config.compilation_config.static_forward_context
-        for name in tuple(context):
-            if name == attn_prefix or name.startswith(f"{attn_prefix}."):
-                del context[name]
-        self.attn = DFlyAttention(vllm_config, attn_prefix)
         self.attn.wo_b.reduce_results = not fuse_mhc_all_reduce
 
 
